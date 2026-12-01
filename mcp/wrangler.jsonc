@@ -1,0 +1,10 @@
+{
+  "name": "varga-trade-product-mcp",
+  "main": "src/worker.mjs",
+  "compatibility_date": "2026-11-26",
+  "account_id": "9ed654737a56eb9534a9eee641a04c09",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": { "ENABLE_MCP": "true" },
+  "observability": { "enabled": false }
+}
