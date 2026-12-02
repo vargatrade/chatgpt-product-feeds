@@ -48,3 +48,13 @@ test('three fixed schemas, annotations and bounded malformed requests',async()=>
   const bad=await (await rpc('tools/call',{name:'search_products',arguments:{market:'US',query:'x'}})).json();
   assert.ok(bad.error||bad.result?.isError);
 });
+
+test('cached categories cannot be changed through a previous public response',()=>{
+  for (const market of ['SK','CZ']) {
+    const expected=getCategories(market,now);
+    const changed=getCategories(market,now);
+    changed.categories[0].name='changed';
+    changed.categories.push({name:'injected',products:999});
+    assert.deepEqual(getCategories(market,now),expected);
+  }
+});
