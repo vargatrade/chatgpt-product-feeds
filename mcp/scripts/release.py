@@ -128,6 +128,54 @@ def verify_files(candidate, manifest):
     if actual != set(manifest['files']): raise ValueError('Unexpected candidate files')
 
 
+def require_active(platform, expected, *, timeout=45):
+    try:
+        active = platform.active(timeout=timeout)
+    except Exception:
+        raise RuntimeError('Cannot confirm exact active deployment; no further writes') from None
+    if active != expected:
+        raise RuntimeError('Active deployment changed; no further writes')
+
+
+def switch_owned(platform, current, version):
+    require_active(platform, current)
+    try:
+        created_id = platform.switch(version)['id']
+    except Exception:
+        raise RuntimeError('Switch result unknown; inspect active deployment before any further write') from None
+    if (not isinstance(created_id, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', created_id)
+            or created_id == current['deployment_id']):
+        raise RuntimeError('Switch did not provide a new deployment ID; no further writes')
+    deployed = {'deployment_id': created_id, 'version_id': version}
+    require_active(platform, deployed)
+    return deployed
+
+
+def verify_restored(platform, restored, old_health, *, clock=time.monotonic, pause=time.sleep):
+    deadline = clock() + 30
+    old_identity = identity(old_health)
+
+    def read_timeout():
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise RuntimeError('CRITICAL: restored catalog identity not confirmed before deadline')
+        return min(5, remaining)
+
+    for attempt in range(3):
+        require_active(platform, restored, timeout=read_timeout())
+        try:
+            restored_identity = identity(platform.health(timeout=read_timeout()))
+        except Exception:
+            restored_identity = None
+        if restored_identity == old_identity:
+            require_active(platform, restored, timeout=read_timeout())
+            read_timeout()  # A late response cannot confirm the restored state.
+            return
+        if attempt < 2 and clock() < deadline:
+            pause(min(5, deadline - clock()))
+    raise RuntimeError('CRITICAL: restored catalog identity not confirmed')
+
+
 def deploy(work, platform=None, file_check=verify_files):
     platform = platform or Platform()
     work = Path(work)
@@ -144,28 +192,16 @@ def deploy(work, platform=None, file_check=verify_files):
     if platform.active() != previous or identity(platform.health()) != manifest['baseline']:
         raise ValueError('Concurrent deployment detected; uploaded candidate not activated')
     release_guard(data, platform.health())
+    current = switch_owned(platform, previous, new_version)
     try:
-        platform.switch(new_version)
-        current = platform.active()
-        if current['version_id'] != new_version:
-            raise RuntimeError('Another deployment owns production; do not overwrite it')
         platform.verify(data['xml_checked_at'])
-        return {'result':'deployed', 'previous_version':previous['version_id'], 'version':new_version}
     except Exception:
-        # Also covers a lost HTTP response after a successful traffic switch.
-        # If state cannot be read, fail visibly; never blindly overwrite another release.
-        current = platform.active()
-        if current['version_id'] == new_version:
-            platform.switch(previous['version_id'])
-            if platform.active()['version_id'] != previous['version_id']:
-                raise RuntimeError('CRITICAL: rollback not confirmed') from None
-            # Restored timestamps must match the old snapshot, including expired data.
-            if identity(platform.health()) != identity(old_health):
-                raise RuntimeError('CRITICAL: restored catalog identity not confirmed') from None
-            raise RuntimeError('Release failed; exact previous version restored') from None
-        if current != previous:
-            raise RuntimeError('Concurrent release detected; manual review required') from None
-        raise RuntimeError('Release failed; previous production version preserved') from None
+        restored = switch_owned(platform, current, previous['version_id'])
+        # Restored timestamps must match the old snapshot, including expired data.
+        verify_restored(platform, restored, old_health)
+        raise RuntimeError('Release failed; exact previous version restored') from None
+    require_active(platform, current)
+    return {'result':'deployed', 'previous_version':previous['version_id'], 'version':new_version}
 
 
 if __name__ == '__main__':
