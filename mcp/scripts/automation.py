@@ -37,6 +37,32 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError('Unexpected source redirect')
 
 
+class SourceHTTPFailure(RuntimeError):
+    def __init__(self, status):
+        super().__init__('Source HTTP request failed')
+        self.status = status
+
+
+class CommandFailure(RuntimeError):
+    def __init__(self, returncode):
+        super().__init__('Local command failed')
+        self.returncode = returncode
+
+
+def checked(phase, source, action, *args):
+    try:
+        return action(*args)
+    except Exception as exc:
+        # Phase and source are fixed call-site labels, never a URL or argument.
+        detail = {'phase': phase, 'source': source}
+        if isinstance(exc, SourceHTTPFailure):
+            detail['http_status'] = exc.status
+        if isinstance(exc, CommandFailure):
+            detail['return_code'] = exc.returncode
+        print('MCP prepare diagnostic: ' + json.dumps(detail), file=sys.stderr, flush=True)
+        raise
+
+
 def fetch(url, body=None):
     host = urlsplit(url).hostname
     if urlsplit(url).scheme != 'https' or host not in {
@@ -55,7 +81,7 @@ def fetch(url, body=None):
         if exc.code == 503 and url.startswith(BASE + '/health'):
             response = exc
         else:
-            raise RuntimeError('Source HTTP error ' + str(exc.code)) from None
+            raise SourceHTTPFailure(exc.code) from None
     with response:
         data = response.read(LIMIT + 1)
     if not data or len(data) > LIMIT:
@@ -92,7 +118,7 @@ def run(args, cwd):
     result = subprocess.run(args, cwd=cwd, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if result.returncode:
-        raise RuntimeError('Local command failed: ' + Path(args[0]).name)
+        raise CommandFailure(result.returncode)
 
 
 def prepare(work, repository_root, transport=fetch, command=run):
@@ -102,9 +128,10 @@ def prepare(work, repository_root, transport=fetch, command=run):
     work.mkdir(parents=True)
     inputs, expected, candidate = (work / p for p in ('inputs', 'expected', 'candidate'))
     inputs.mkdir(); expected.mkdir(); candidate.mkdir()
-    old = baseline(read_json(BASE + '/health', transport))
+    old = baseline(checked('fetch', 'production-health', read_json, BASE + '/health', transport))
     (work / 'baseline.json').write_text(json.dumps(old), encoding='utf-8')
-    metadata = read_json('https://api.github.com/repos/' + REPO + '/commits/main', transport)
+    metadata = checked('fetch', 'github-main', read_json,
+                       'https://api.github.com/repos/' + REPO + '/commits/main', transport)
     commit = metadata['sha']
     if len(commit) != 40 or any(c not in '0123456789abcdef' for c in commit):
         raise ValueError('Invalid source commit')
@@ -112,17 +139,18 @@ def prepare(work, repository_root, transport=fetch, command=run):
     for shop, url in SOURCES.items():
         # Record request start, so a slow download cannot make evidence younger.
         captures.append(datetime.now(timezone.utc))
-        (inputs / (shop + '.xml')).write_bytes(transport(url))
+        (inputs / (shop + '.xml')).write_bytes(checked('fetch-xml', shop, transport, url))
         csv_url = f'https://raw.githubusercontent.com/{REPO}/{commit}/feeds/{shop}-chatgpt.csv'
-        (inputs / (shop + '.csv')).write_bytes(transport(csv_url))
+        (inputs / (shop + '.csv')).write_bytes(checked('fetch-csv', shop, transport, csv_url))
         converter = 'convert_feed.py' if shop == 'kupteraz' else 'convert_svetpristroju.py'
-        command([sys.executable, str(Path(repository_root).resolve()/converter),
+        checked('convert', shop, command,
+                [sys.executable, str(Path(repository_root).resolve()/converter),
                  '--source', str(inputs/(shop+'.xml')), '--output', str(expected/(shop+'.csv')),
                  '--report', str(expected/(shop+'-report.json'))], repository_root)
     provenance = {'commit': commit, 'xml_checked_at': min(captures).isoformat(),
                   'fetched_at': datetime.now(timezone.utc).isoformat()}
     (inputs/'provenance.json').write_text(json.dumps(provenance), encoding='utf-8')
-    build(inputs, candidate, work/'baseline.json', True, expected)
+    checked('validate', 'catalog', build, inputs, candidate, work/'baseline.json', True, expected)
     for folder in ('src',):
         shutil.copytree(ROOT/folder, candidate/folder)
     shutil.copy2(ROOT/'wrangler.jsonc', candidate/'wrangler.jsonc')
@@ -131,13 +159,14 @@ def prepare(work, repository_root, transport=fetch, command=run):
     (candidate/'test').mkdir()
     shutil.copy2(ROOT/'test/candidate.test.mjs', candidate/'test/candidate.test.mjs')
     shutil.copy2(ROOT/'test/tool-contract.json', candidate/'test/tool-contract.json')
-    command(['node', 'scripts/build-tool-list.mjs'], candidate)
-    command(['node', '--test', 'test/candidate.test.mjs'], candidate)
-    command(['node', str(ROOT/'node_modules/wrangler/bin/wrangler.js'), 'deploy',
+    checked('schema-check', 'mcp-sdk', command, ['node', 'scripts/build-tool-list.mjs'], candidate)
+    checked('test', 'candidate', command, ['node', '--test', 'test/candidate.test.mjs'], candidate)
+    checked('dry-build', 'wrangler', command,
+            ['node', str(ROOT/'node_modules/wrangler/bin/wrangler.js'), 'deploy',
              '--dry-run', '--outdir', str(work/'bundle')], candidate)
     data = json.loads((candidate/'data/catalog.json').read_text(encoding='utf-8'))
     # Checks may take time: enforce evidence age again after building.
-    release_guard(data, old)
+    checked('release-guard', 'catalog', release_guard, data, old)
     files = {str(p.relative_to(candidate)).replace('\\', '/'): hashlib.sha256(p.read_bytes()).hexdigest()
              for p in candidate.rglob('*') if p.is_file() and '.wrangler' not in p.parts}
     manifest = {'baseline': identity(old), 'candidate_time': data['xml_checked_at'], 'files': files}

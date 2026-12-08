@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'verify reads access; deploy refreshes production; rollback-test exercises B to A to B'
+        description: 'verify reads access; prepare validates inputs; deploy refreshes production; rollback-test exercises B to A to B'
         type: choice
-        options: [verify, deploy, rollback-test]
+        options: [verify, prepare, deploy, rollback-test]
         default: verify
         required: true
       rollback_plan:
@@ -24,7 +24,7 @@ jobs:
     if: >-
       github.repository == 'vargatrade/chatgpt-product-feeds' &&
       github.event.repository.private == false &&
-      ((github.event_name == 'workflow_dispatch' && inputs.operation == 'verify') ||
+      ((github.event_name == 'workflow_dispatch' && (inputs.operation == 'verify' || inputs.operation == 'prepare')) ||
        (github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-test' &&
         vars.MCP_ROLLBACK_TEST_ENABLED == 'true' && vars.MCP_DEPLOY_ENABLED == 'false' &&
         vars.MCP_AUTOMATION_ENABLED != 'true' && vars.MCP_MONITOR_ENABLED != 'true') ||
@@ -58,7 +58,7 @@ jobs:
           npm install --global pnpm@11.25.0 --ignore-scripts
           pnpm install --frozen-lockfile
       - name: Fetch, validate, test and dry-build isolated candidate
-        if: github.event_name == 'schedule' || inputs.operation == 'deploy'
+        if: github.event_name == 'schedule' || inputs.operation == 'deploy' || inputs.operation == 'prepare'
         run: python scripts/automation.py prepare --work .build/run --repository-root ..
       - name: Verify existing Worker access and Wrangler without uploading or deploying
         if: github.event_name == 'workflow_dispatch' && inputs.operation == 'verify'
