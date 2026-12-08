@@ -126,9 +126,12 @@ def prepare(work, repository_root, transport=fetch, command=run):
     for folder in ('src',):
         shutil.copytree(ROOT/folder, candidate/folder)
     shutil.copy2(ROOT/'wrangler.jsonc', candidate/'wrangler.jsonc')
+    (candidate/'scripts').mkdir()
+    shutil.copy2(ROOT/'scripts/build-tool-list.mjs', candidate/'scripts/build-tool-list.mjs')
     (candidate/'test').mkdir()
     shutil.copy2(ROOT/'test/candidate.test.mjs', candidate/'test/candidate.test.mjs')
     shutil.copy2(ROOT/'test/tool-contract.json', candidate/'test/tool-contract.json')
+    command(['node', 'scripts/build-tool-list.mjs'], candidate)
     command(['node', '--test', 'test/candidate.test.mjs'], candidate)
     command(['node', str(ROOT/'node_modules/wrangler/bin/wrangler.js'), 'deploy',
              '--dry-run', '--outdir', str(work/'bundle')], candidate)
@@ -142,7 +145,7 @@ def prepare(work, repository_root, transport=fetch, command=run):
     return manifest
 
 
-def monitor(transport=fetch, expected_time=None, warning_hours=12):
+def monitor(transport=fetch, expected_time=None, warning_hours=12, expected_contract=None):
     health = read_json(BASE+'/health', transport)
     checked = datetime.fromisoformat(health['xml_checked_at'].replace('Z', '+00:00'))
     age = (datetime.now(timezone.utc)-checked).total_seconds()
@@ -164,6 +167,8 @@ def monitor(transport=fetch, expected_time=None, warning_hours=12):
     tools = rpc('tools/list', {})['tools']
     if {t['name'] for t in tools} != {'search_products','get_product','get_categories'} or len(tools) != 3:
         raise ValueError('Unexpected tool list')
+    if expected_contract is not None and tools != expected_contract:
+        raise ValueError('Public MCP tool contract changed')
     for market, currency, domain in [('SK','EUR','kupteraz.sk'), ('CZ','CZK','svetpristroju.cz')]:
         def call(name, arguments):
             value = rpc('tools/call', {'name':name, 'arguments':arguments})['structuredContent']

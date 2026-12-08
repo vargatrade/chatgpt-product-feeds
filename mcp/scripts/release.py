@@ -39,16 +39,15 @@ class Platform:
         if not value.get('success'): raise RuntimeError('Cloudflare operation rejected')
         return value['result']
 
-    def active(self):
+    def deployments(self):
         result = self.api('/deployments')
-        deployments = result['deployments'] if isinstance(result, dict) else result
+        return result['deployments'] if isinstance(result, dict) else result
+
+    def active(self):
+        deployments = self.deployments()
         if not deployments: raise ValueError('Existing deployment required')
         # Official API contract: first item is the deployment actively serving traffic.
-        current = deployments[0]
-        versions = current['versions']
-        if len(versions) != 1 or versions[0]['percentage'] != 100:
-            raise ValueError('Split deployments require manual review')
-        return {'deployment_id':current['id'], 'version_id':versions[0]['version_id']}
+        return deployment_identity(deployments[0])
 
     def health(self):
         return baseline(read_json(BASE+'/health'))
@@ -69,19 +68,25 @@ class Platform:
 
     def switch(self, version):
         if not re.fullmatch(r'[0-9a-f-]{36}', version): raise ValueError('Invalid version')
-        self.api('/deployments', {'strategy':'percentage',
+        return self.api('/deployments', {'strategy':'percentage',
                   'versions':[{'version_id':version, 'percentage':100}]})
 
-    def verify(self, checked):
+    def verify(self, checked, expected_contract=None):
         last = None
         for attempt in range(3):
             try:
-                monitor(expected_time=checked)
-                return
+                return monitor(expected_time=checked, expected_contract=expected_contract)
             except Exception as exc:
                 last = exc
                 if attempt < 2: time.sleep(5)
         raise RuntimeError('Postdeployment checks failed') from last
+
+
+def deployment_identity(deployment):
+    versions = deployment['versions']
+    if len(versions) != 1 or versions[0]['percentage'] != 100:
+        raise ValueError('Split deployments require manual review')
+    return {'deployment_id': deployment['id'], 'version_id': versions[0]['version_id']}
 
 
 def verify_access(platform=None):

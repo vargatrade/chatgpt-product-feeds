@@ -6,8 +6,9 @@
   "scripts": {
     "prepare:data": "python scripts/prepare_catalog.py",
     "test": "node --test test/*.test.mjs",
-    "dev": "wrangler dev --local",
-    "build:check": "wrangler deploy --dry-run --outdir .build"
+    "generate:tool-list": "node scripts/build-tool-list.mjs --write",
+    "dev": "node scripts/build-tool-list.mjs && wrangler dev --local",
+    "build:check": "node scripts/build-tool-list.mjs && wrangler deploy --dry-run --outdir .build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

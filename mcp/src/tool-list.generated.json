@@ -1,0 +1,124 @@
+[
+  {
+    "name": "search_products",
+    "title": "Search KupTeraz.sk or SvetPristroju.cz products",
+    "description": "Use this when looking for products by name, model, brand, GTIN or category in one selected shop. Text matching supports Slovak and Czech accents. Not semantic recommendations. Prices are in the selected shop currency.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "market": {
+          "type": "string",
+          "enum": [
+            "SK",
+            "CZ"
+          ],
+          "description": "Required shop: SK=KupTeraz.sk/EUR, CZ=SvetPristroju.cz/CZK. Ask if unclear. No currency conversion."
+        },
+        "limit": {
+          "default": 5,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "offset": {
+          "default": 0,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "in_stock_only": {
+          "default": false,
+          "type": "boolean"
+        },
+        "min_price": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_price": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "query",
+        "market"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "get_product",
+    "title": "Get an exact product and shop price",
+    "description": "Use this after search_products to get details using its exact market-prefixed ID. SK:24 and CZ:24 are distinct offers. Does not fetch arbitrary URLs or live stock.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^(SK|CZ):[A-Za-z0-9_-]{1,80}$"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "get_categories",
+    "title": "List product categories in one shop",
+    "description": "Use this to discover category paths actually present in the public catalog of one selected shop.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "type": "object",
+      "properties": {
+        "market": {
+          "type": "string",
+          "enum": [
+            "SK",
+            "CZ"
+          ],
+          "description": "Required shop: SK=KupTeraz.sk/EUR, CZ=SvetPristroju.cz/CZK. Ask if unclear. No currency conversion."
+        }
+      },
+      "required": [
+        "market"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  }
+]

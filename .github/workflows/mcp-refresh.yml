@@ -3,11 +3,15 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: 'verify reads permissions only; deploy changes production'
+        description: 'verify reads access; deploy refreshes production; rollback-test exercises B to A to B'
         type: choice
-        options: [verify, deploy]
+        options: [verify, deploy, rollback-test]
         default: verify
         required: true
+      rollback_plan:
+        description: 'Rollback test only. Approved JSON plan with recorded A and B identities.'
+        type: string
+        required: false
   schedule:
     - cron: '17 2,6,10,14,18,22 * * *'
 permissions:
@@ -21,6 +25,9 @@ jobs:
       github.repository == 'vargatrade/chatgpt-product-feeds' &&
       github.event.repository.private == false &&
       ((github.event_name == 'workflow_dispatch' && inputs.operation == 'verify') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-test' &&
+        vars.MCP_ROLLBACK_TEST_ENABLED == 'true' && vars.MCP_DEPLOY_ENABLED == 'false' &&
+        vars.MCP_AUTOMATION_ENABLED != 'true' && vars.MCP_MONITOR_ENABLED != 'true') ||
        (vars.MCP_DEPLOY_ENABLED == 'true' &&
         ((github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy') ||
          (github.event_name == 'schedule' && vars.MCP_AUTOMATION_ENABLED == 'true')))) &&
@@ -38,6 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: github.event_name != 'workflow_dispatch' || inputs.operation != 'rollback-test'
         with:
           node-version: '24.22.3'
           package-manager-cache: false
@@ -45,6 +53,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install locked dependencies without deployment credentials
+        if: github.event_name != 'workflow_dispatch' || inputs.operation != 'rollback-test'
         run: |
           npm install --global pnpm@11.25.0 --ignore-scripts
           pnpm install --frozen-lockfile
@@ -63,3 +72,13 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: '9ed654737a56eb9534a9eee641a04c09'
         run: python scripts/release.py --work .build/run
+      - name: Exercise rollback and return to approved version
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-test'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MCP_ROLLBACK_PLAN: ${{ inputs.rollback_plan }}
+          MCP_ROLLBACK_TEST_ENABLED: ${{ vars.MCP_ROLLBACK_TEST_ENABLED }}
+          MCP_DEPLOY_ENABLED: ${{ vars.MCP_DEPLOY_ENABLED }}
+          MCP_AUTOMATION_ENABLED: ${{ vars.MCP_AUTOMATION_ENABLED }}
+          MCP_MONITOR_ENABLED: ${{ vars.MCP_MONITOR_ENABLED }}
+        run: python scripts/rollback_drill.py

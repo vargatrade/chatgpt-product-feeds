@@ -6,6 +6,11 @@ import worker from '../src/worker.mjs';
 import catalog from '../data/catalog.json' with {type:'json'};
 import {searchProducts,getProduct,getCategories,freshness,catalogHealth} from '../src/catalog.mjs';
 const now=Date.parse(catalog.xml_checked_at)+1000;
+const request = body => worker.fetch(new Request('https://example.test/mcp', {
+  method:'POST', headers:{'content-type':'application/json', accept:'application/json, text/event-stream'},
+  body:JSON.stringify(body)
+}), {ENABLE_MCP:'true'});
+const rpc = (id, method, params={}) => ({jsonrpc:'2.0', id, method, params});
 test('fresh candidate: both markets, exact money, IDs, URLs, GTIN and categories',()=>{
   for(const [market,currency,host] of [['SK','EUR','kupteraz.sk'],['CZ','CZK','svetpristroju.cz']]){
     const products=catalog.products.filter(p=>p.market===market);
@@ -38,15 +43,31 @@ test('12h alarm, 24h expiry, invalid IDs and no inference',()=>{
   assert.equal(getProduct(catalog.products[0].id,now).product.accessory_ids,null);
 });
 test('three fixed schemas, annotations and bounded malformed requests',async()=>{
-  const rpc=async(method,params={})=>worker.fetch(new Request('https://example.test/mcp',{
-    method:'POST',headers:{'content-type':'application/json',accept:'application/json, text/event-stream'},
-    body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})}),{ENABLE_MCP:'true'});
-  const list=(await (await rpc('tools/list')).json()).result.tools;
+  const list=(await (await request(rpc(1, 'tools/list'))).json()).result.tools;
   assert.deepEqual(list,contract,'Existing tool names, schemas, descriptions and annotations must be preserved');
   assert.deepEqual(list.map(t=>t.name).sort(),['get_categories','get_product','search_products']);
   for(const t of list){assert.equal(t.annotations.readOnlyHint,true);assert.equal(t.annotations.destructiveHint,false);}
-  const bad=await (await rpc('tools/call',{name:'search_products',arguments:{market:'US',query:'x'}})).json();
+  const bad=await (await request(rpc(1, 'tools/call', {name:'search_products',arguments:{market:'US',query:'x'}}))).json();
   assert.ok(bad.error||bad.result?.isError);
+});
+
+test('tools list stays exact across concurrent requests and a mixed batch', async () => {
+  const batch = [
+    rpc(1, 'tools/list'),
+    rpc(2, 'tools/list', {cursor:123}),
+    rpc(3, 'tools/call', {name:'get_product', arguments:{id:'bad'}})
+  ];
+  const responses = await Promise.all([request(batch), request(rpc(1, 'tools/list')),
+    request(rpc(1, 'tools/list', {cursor:'valid-cursor'}))]);
+  for (const response of responses) assert.equal(response.status, 200);
+  const [mixed, first, second] = await Promise.all(responses.map(response => response.json()));
+  const byId = new Map(mixed.map(item => [item.id, item]));
+  assert.equal(byId.size, 3);
+  assert.deepEqual(byId.get(1).result.tools, contract);
+  assert.deepEqual(first.result.tools, contract);
+  assert.deepEqual(second.result.tools, contract);
+  assert.equal(byId.get(2).error.code, -32603);
+  assert.equal(byId.get(3).result.isError, true);
 });
 
 test('cached categories cannot be changed through a previous public response',()=>{
