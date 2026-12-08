@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError
@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = 'https://varga-trade-product-mcp.vargatrade.workers.dev'
 REPO = 'vargatrade/chatgpt-product-feeds'
 LIMIT = 16 * 1024 * 1024
+FRESHNESS_ERROR = 'Catalog unavailable, expired or older than warning threshold'
 SOURCES = {
     'kupteraz': 'https://www.kupteraz.sk/fotky3776/xml/google_nakupy.xml',
     'svetpristroju': 'https://www.svetpristroju.cz/fotky16797/xml/google_nakupy.xml',
@@ -63,7 +64,7 @@ def checked(phase, source, action, *args):
         raise
 
 
-def fetch(url, body=None):
+def fetch(url, body=None, *, timeout=45):
     host = urlsplit(url).hostname
     if urlsplit(url).scheme != 'https' or host not in {
         'www.kupteraz.sk', 'www.svetpristroju.cz', 'api.github.com',
@@ -75,7 +76,7 @@ def fetch(url, body=None):
         headers.update({'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'})
     req = Request(url, data=json.dumps(body).encode() if body is not None else None, headers=headers)
     try:
-        response = build_opener(NoRedirect).open(req, timeout=45)
+        response = build_opener(NoRedirect).open(req, timeout=timeout)
     except HTTPError as exc:
         # Expired health is still valid baseline evidence, never fresh data.
         if exc.code == 503 and url.startswith(BASE + '/health'):
@@ -179,7 +180,7 @@ def monitor(transport=fetch, expected_time=None, warning_hours=12, expected_cont
     checked = datetime.fromisoformat(health['xml_checked_at'].replace('Z', '+00:00'))
     age = (datetime.now(timezone.utc)-checked).total_seconds()
     if health.get('stale') or health.get('status') != 'ok' or not -300 <= age <= warning_hours*3600:
-        raise ValueError('Catalog unavailable, expired or older than warning threshold')
+        raise ValueError(FRESHNESS_ERROR)
     if expected_time is not None and health['xml_checked_at'] != expected_time:
         raise ValueError('Unexpected deployed catalog')
     def rpc(method, params):
@@ -217,15 +218,39 @@ def monitor(transport=fetch, expected_time=None, warning_hours=12, expected_cont
     return health
 
 
+def alarm_fixture():
+    # A 13-hour snapshot passes the serving window but must fail the monitor's 12-hour guard.
+    checked = datetime.now(timezone.utc) - timedelta(hours=13)
+
+    def fixture(url, body=None):
+        if url != BASE+'/health' or body is not None:
+            raise AssertionError('Alarm fixture must stop at the isolated health response')
+        return json.dumps({'status': 'ok', 'stale': False, 'xml_checked_at': checked.isoformat()}).encode()
+
+    try:
+        monitor(transport=fixture)
+    except ValueError as exc:
+        if str(exc) != FRESHNESS_ERROR:
+            raise
+    else:
+        raise AssertionError('Expected freshness alarm did not fire')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['prepare', 'monitor'])
+    parser.add_argument('mode', choices=['prepare', 'monitor', 'alarm-fixture'])
     parser.add_argument('--work', default=str(ROOT/'.build/run'))
     parser.add_argument('--repository-root', default=str(ROOT.parent))
     args = parser.parse_args()
     try:
-        if args.mode == 'prepare': prepare(args.work, args.repository_root)
-        else: monitor()
+        if args.mode == 'prepare':
+            prepare(args.work, args.repository_root)
+        elif args.mode == 'alarm-fixture':
+            alarm_fixture()
+            print('MCP_ALARM_TEST_12H', file=sys.stderr)
+            sys.exit(1)
+        else:
+            monitor()
         print('MCP '+args.mode+': OK')
     except Exception as exc:
         # Sanitized errors: never print network response, product text or environment.

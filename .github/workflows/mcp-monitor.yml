@@ -1,6 +1,13 @@
 name: MCP availability and freshness
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Check the live monitor or exercise the isolated 12-hour alarm'
+        type: choice
+        options: [monitor, alarm-fixture]
+        default: monitor
+        required: true
   schedule:
     - cron: '47 * * * *'
 permissions:
@@ -25,4 +32,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Health and all three tools on both markets, warn after 12h
+        if: github.event_name != 'workflow_dispatch' || inputs.mode != 'alarm-fixture'
         run: python mcp/scripts/automation.py monitor
+      - name: Isolated 12-hour alarm fixture (expected failure)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'alarm-fixture'
+        run: python mcp/scripts/automation.py alarm-fixture

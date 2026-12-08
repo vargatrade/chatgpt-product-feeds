@@ -3,14 +3,27 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
-from automation import ROOT
+from automation import ROOT, SourceHTTPFailure
 from release import Platform, deployment_identity
 
 WARNING_WINDOW = timedelta(hours=12)
 JOB_RESERVE = timedelta(minutes=15)
+VERIFY_WINDOW_SECONDS = 30
+READ_MAX_SECONDS = 5
+VERIFY_ATTEMPTS = 3
+VERIFY_PAUSE_SECONDS = 5
 SNAPSHOT_FIELDS = {'deployment_id', 'version_id', 'xml_checked_at', 'source_commit', 'catalog_counts'}
+
+
+class RollbackStopped(RuntimeError):
+    """The active deployment cannot safely be used for further writes."""
+
+
+class PublicVerificationFailed(RuntimeError):
+    """The expected deployment is owned, but public checks did not pass in time."""
 
 
 def utc_now():
@@ -57,11 +70,58 @@ def require_fresh(snapshot, now, reserve=timedelta()):
         raise ValueError('Snapshot outside the rollback freshness window')
 
 
-def verify_snapshot(platform, snapshot, contract):
-    initial = platform.health()
-    check_identity(initial, snapshot)
-    verified = platform.verify(initial['xml_checked_at'], expected_contract=contract)
-    check_identity(verified, snapshot)
+def verify_snapshot(platform, snapshot, active, contract, phase, record, clock, pause):
+    deadline = clock() + VERIFY_WINDOW_SECONDS
+
+    def read_timeout():
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError('Rollback verification window ended')
+        return min(READ_MAX_SECONDS, remaining)
+
+    def confirm_ownership(attempt, check):
+        try:
+            observed = platform.active(timeout=read_timeout())
+            read_timeout()  # A late response cannot confirm ownership.
+        except Exception:
+            record({'stage': 'verification_stopped', 'phase': phase, 'attempt': attempt,
+                    'check': check, 'reason': 'ownership_unconfirmed'})
+            raise RollbackStopped('Cannot confirm active deployment ownership; no further writes') from None
+        if observed != active:
+            record({'stage': 'verification_stopped', 'phase': phase, 'attempt': attempt,
+                    'check': check, 'reason': 'deployment_changed'})
+            raise RollbackStopped('Active deployment changed during verification; no further writes')
+
+    for attempt in range(1, VERIFY_ATTEMPTS + 1):
+        if clock() >= deadline:
+            break
+        confirm_ownership(attempt, 'ownership_before')
+        check = 'health_read'
+        try:
+            initial = platform.health(timeout=read_timeout())
+            read_timeout()
+            check = 'health_identity'
+            check_identity(initial, snapshot)
+            check = 'mcp_checks'
+            verified = platform.verify_once(initial['xml_checked_at'], contract, read_timeout)
+            read_timeout()
+            check = 'mcp_identity'
+            check_identity(verified, snapshot)
+        except Exception as exc:
+            reason = 'deadline_exceeded' if clock() >= deadline else 'public_check_failed'
+            detail = {'stage': 'verification_read_failed', 'phase': phase, 'attempt': attempt,
+                      'check': check, 'reason': reason}
+            if isinstance(exc, SourceHTTPFailure):
+                detail['http_status'] = exc.status
+            record(detail)
+            if reason == 'deadline_exceeded':
+                break
+            if attempt < VERIFY_ATTEMPTS:
+                pause(min(VERIFY_PAUSE_SECONDS, max(0, deadline - clock())))
+        else:
+            confirm_ownership(attempt, 'ownership_after')
+            return
+    raise PublicVerificationFailed('Public health, catalog identity or MCP checks did not pass in time')
 
 
 def check_identity(health, snapshot):
@@ -72,35 +132,48 @@ def check_identity(health, snapshot):
         raise ValueError('Unexpected public catalog identity')
 
 
-def switch_from(platform, current, version):
-    if platform.active() != current:
-        raise RuntimeError('Active deployment changed before switch; no write attempted')
+def switch_from(platform, current, version, before_switch):
+    try:
+        active = platform.active()
+    except Exception:
+        raise RollbackStopped('Cannot confirm active deployment before switch; no write attempted') from None
+    if active != current:
+        raise RollbackStopped('Active deployment changed before switch; no write attempted')
+    before_switch()
     try:
         # Use the deployment ID returned by this write to prove ownership.
         created_id = platform.switch(version)['id']
     except Exception:
-        raise RuntimeError('Switch result unknown; inspect active deployment before any further write') from None
+        raise RollbackStopped('Switch result unknown; inspect active deployment before any further write') from None
     deployed = {'deployment_id': created_id, 'version_id': version}
-    if not created_id or created_id == current['deployment_id'] or platform.active() != deployed:
-        raise RuntimeError('Cannot prove ownership of switched deployment; stop for manual review')
+    try:
+        owned = bool(created_id) and created_id != current['deployment_id'] and platform.active() == deployed
+    except Exception:
+        owned = False
+    if not owned:
+        raise RollbackStopped('Cannot prove ownership of switched deployment; stop for manual review')
     return deployed
 
 
-def drill(plan, platform, contract, now=utc_now, record=lambda value: None):
+def drill(plan, platform, contract, now=utc_now, record=lambda value: None, *,
+          clock=time.monotonic, pause=time.sleep):
     a, b = validate_plan(plan, now())
     history = platform.deployments()
     if [deployment_identity(item) for item in history[:2]] != [deployment_ids(b), deployment_ids(a)]:
-        raise RuntimeError('Expected B active and A immediately previous')
-    verify_snapshot(platform, b, contract)
+        raise RollbackStopped('Expected B active and A immediately previous')
+    verify_snapshot(platform, b, deployment_ids(b), contract, 'initial_b', record, clock, pause)
     record({'stage': 'verified_b_before', **deployment_ids(b)})
 
-    require_fresh(a, now(), JOB_RESERVE)
-    require_fresh(b, now(), JOB_RESERVE)
-    active_a = switch_from(platform, deployment_ids(b), a['version_id'])
+    def guard_a():
+        checked = now()
+        require_fresh(a, checked, JOB_RESERVE)
+        require_fresh(b, checked, JOB_RESERVE)
+
+    active_a = switch_from(platform, deployment_ids(b), a['version_id'], guard_a)
     record({'stage': 'switched_to_a', **active_a})
     try:
-        verify_snapshot(platform, a, contract)
-    except Exception:
+        verify_snapshot(platform, a, active_a, contract, 'switched_a', record, clock, pause)
+    except PublicVerificationFailed:
         # Complete the planned return if we still own A and the known B is fresh.
         a_verified = False
         record({'stage': 'a_verification_failed', **active_a})
@@ -108,18 +181,15 @@ def drill(plan, platform, contract, now=utc_now, record=lambda value: None):
         a_verified = True
         record({'stage': 'verified_a', **active_a})
 
-    require_fresh(b, now())
-    restored_b = switch_from(platform, active_a, b['version_id'])
+    restored_b = switch_from(platform, active_a, b['version_id'], lambda: require_fresh(b, now()))
     record({'stage': 'returned_to_b', **restored_b})
     try:
-        verify_snapshot(platform, b, contract)
-    except Exception:
-        raise RuntimeError('Returned to B but public verification failed; stop for manual review') from None
-    if platform.active() != restored_b:
-        raise RuntimeError('Active deployment changed after returning to B')
+        verify_snapshot(platform, b, restored_b, contract, 'restored_b', record, clock, pause)
+    except PublicVerificationFailed:
+        raise RollbackStopped('Returned to B but public verification failed; stop for manual review') from None
     record({'stage': 'verified_b_after', **restored_b})
     if not a_verified:
-        raise RuntimeError('A verification failed; B was restored and verified')
+        raise RollbackStopped('A verification failed; B was restored and verified')
     return {'result': 'rollback-test passed', 'b_before': deployment_ids(b), 'a': active_a, 'b_after': restored_b}
 
 
@@ -142,6 +212,6 @@ if __name__ == '__main__':
         print(json.dumps(result))
     except Exception as exc:
         # Do not log plans, credentials, response bodies, or untrusted values.
-        detail = str(exc) if type(exc) is RuntimeError else type(exc).__name__
+        detail = str(exc) if type(exc) in (RollbackStopped, PublicVerificationFailed) else type(exc).__name__
         print('MCP rollback test stopped: ' + detail, file=sys.stderr)
         sys.exit(1)

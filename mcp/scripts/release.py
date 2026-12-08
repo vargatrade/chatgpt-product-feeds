@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 from urllib.request import Request, build_opener
-from automation import ROOT, BASE, NoRedirect, baseline, identity, read_json, monitor
+from automation import ROOT, BASE, NoRedirect, baseline, fetch, identity, read_json, monitor
 from prepare_catalog import release_guard
 
 ACCOUNT = '9ed654737a56eb9534a9eee641a04c09'
@@ -28,29 +28,29 @@ class Platform:
         self.token = os.environ.get('CLOUDFLARE_API_TOKEN')
         if not self.token: raise ValueError('Deployment token missing')
 
-    def api(self, suffix, payload=None):
+    def api(self, suffix, payload=None, *, timeout=45):
         request = Request(API+suffix, data=json.dumps(payload).encode() if payload else None,
                           headers={'Authorization':'Bearer '+self.token, 'Content-Type':'application/json'})
         try:
-            with build_opener(NoRedirect).open(request, timeout=45) as response:
+            with build_opener(NoRedirect).open(request, timeout=timeout) as response:
                 value = json.loads(response.read(2*1024*1024))
         except Exception:
             raise RuntimeError('Cloudflare request failed; response suppressed') from None
         if not value.get('success'): raise RuntimeError('Cloudflare operation rejected')
         return value['result']
 
-    def deployments(self):
-        result = self.api('/deployments')
+    def deployments(self, *, timeout=45):
+        result = self.api('/deployments', timeout=timeout)
         return result['deployments'] if isinstance(result, dict) else result
 
-    def active(self):
-        deployments = self.deployments()
+    def active(self, *, timeout=45):
+        deployments = self.deployments(timeout=timeout)
         if not deployments: raise ValueError('Existing deployment required')
         # Official API contract: first item is the deployment actively serving traffic.
         return deployment_identity(deployments[0])
 
-    def health(self):
-        return baseline(read_json(BASE+'/health'))
+    def health(self, *, timeout=45):
+        return baseline(read_json(BASE+'/health', lambda url: fetch(url, timeout=timeout)))
 
     def upload(self, candidate):
         # Token is supplied only to this step; stdout/stderr are never logged.
@@ -70,6 +70,11 @@ class Platform:
         if not re.fullmatch(r'[0-9a-f-]{36}', version): raise ValueError('Invalid version')
         return self.api('/deployments', {'strategy':'percentage',
                   'versions':[{'version_id':version, 'percentage':100}]})
+
+    def verify_once(self, checked, expected_contract, read_timeout):
+        def transport(url, body=None):
+            return fetch(url, body, timeout=read_timeout())
+        return monitor(transport=transport, expected_time=checked, expected_contract=expected_contract)
 
     def verify(self, checked, expected_contract=None):
         last = None
