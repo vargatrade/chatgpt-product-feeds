@@ -29,7 +29,8 @@ jobs:
         vars.MCP_ROLLBACK_TEST_ENABLED == 'true' && vars.MCP_DEPLOY_ENABLED == 'false' &&
         vars.MCP_AUTOMATION_ENABLED != 'true' && vars.MCP_MONITOR_ENABLED != 'true') ||
        (vars.MCP_DEPLOY_ENABLED == 'true' &&
-        ((github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy') ||
+        ((github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy' &&
+          vars.MCP_AUTOMATION_ENABLED != 'true') ||
          (github.event_name == 'schedule' && vars.MCP_AUTOMATION_ENABLED == 'true')))) &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
@@ -52,6 +53,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
+      - name: Check approved scheduled pilot slot
+        if: github.event_name == 'schedule'
+        env:
+          MCP_AUTOMATION_PILOT: ${{ vars.MCP_AUTOMATION_PILOT }}
+        run: python scripts/pilot_guard.py
       - name: Install locked dependencies without deployment credentials
         if: github.event_name != 'workflow_dispatch' || inputs.operation != 'rollback-test'
         run: |
@@ -71,6 +77,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: '9ed654737a56eb9534a9eee641a04c09'
+          MCP_AUTOMATION_PILOT: ${{ vars.MCP_AUTOMATION_PILOT }}
         run: python scripts/release.py --work .build/run
       - name: Exercise rollback and return to approved version
         if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-test'

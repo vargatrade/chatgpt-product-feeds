@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.request import Request, build_opener
 from automation import ROOT, BASE, NoRedirect, baseline, fetch, identity, read_json, monitor
 from prepare_catalog import release_guard
+from pilot_guard import PilotDenied, require_permit
 
 ACCOUNT = '9ed654737a56eb9534a9eee641a04c09'
 WORKER = 'varga-trade-product-mcp'
@@ -52,7 +53,7 @@ class Platform:
     def health(self, *, timeout=45):
         return baseline(read_json(BASE+'/health', lambda url: fetch(url, timeout=timeout)))
 
-    def upload(self, candidate):
+    def upload(self, candidate, *, timeout=None):
         # Token is supplied only to this step; stdout/stderr are never logged.
         env = {**os.environ, 'CLOUDFLARE_ACCOUNT_ID':ACCOUNT,
                'WRANGLER_SEND_METRICS':'false', 'CI':'true', 'NO_COLOR':'1',
@@ -60,7 +61,7 @@ class Platform:
                'XDG_CONFIG_HOME':str(Path(candidate).resolve().parent/'wrangler-release-config')}
         result = subprocess.run(['node', str(ROOT/'node_modules/wrangler/bin/wrangler.js'),
             'versions','upload','--strict','--upload-source-maps=false'], cwd=candidate,
-            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
         if result.returncode: raise RuntimeError('Version upload failed; production unchanged')
         found = re.findall(r'Worker Version ID:\s*([0-9a-f-]{36})', result.stdout)
         if len(found) != 1: raise ValueError('Unable to identify uploaded version; no traffic switch')
@@ -76,14 +77,30 @@ class Platform:
             return fetch(url, body, timeout=read_timeout())
         return monitor(transport=transport, expected_time=checked, expected_contract=expected_contract)
 
-    def verify(self, checked, expected_contract=None):
+    def verify(self, checked, expected_contract=None, *, timeout=None):
+        deadline = time.monotonic() + timeout if timeout is not None else None
+
+        def remaining():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError('Pilot postcheck window exceeded')
+            return min(5, left)
+
         last = None
         for attempt in range(3):
             try:
+                if deadline is not None:
+                    result = self.verify_once(checked, expected_contract, remaining)
+                    remaining()
+                    return result
                 return monitor(expected_time=checked, expected_contract=expected_contract)
             except Exception as exc:
                 last = exc
-                if attempt < 2: time.sleep(5)
+                if attempt < 2:
+                    if deadline is None:
+                        time.sleep(5)
+                    elif time.monotonic() < deadline:
+                        time.sleep(min(5, max(0, deadline - time.monotonic())))
         raise RuntimeError('Postdeployment checks failed') from last
 
 
@@ -137,8 +154,10 @@ def require_active(platform, expected, *, timeout=45):
         raise RuntimeError('Active deployment changed; no further writes')
 
 
-def switch_owned(platform, current, version):
+def switch_owned(platform, current, version, *, before_switch=None):
     require_active(platform, current)
+    if before_switch is not None:
+        before_switch()
     try:
         created_id = platform.switch(version)['id']
     except Exception:
@@ -176,7 +195,7 @@ def verify_restored(platform, restored, old_health, *, clock=time.monotonic, pau
     raise RuntimeError('CRITICAL: restored catalog identity not confirmed')
 
 
-def deploy(work, platform=None, file_check=verify_files):
+def deploy(work, platform=None, file_check=verify_files, *, pilot=None):
     platform = platform or Platform()
     work = Path(work)
     manifest = json.loads((work/'manifest.json').read_text(encoding='utf-8'))
@@ -187,21 +206,32 @@ def deploy(work, platform=None, file_check=verify_files):
     release_guard(data, old_health)
     if identity(old_health) != manifest['baseline']: raise ValueError('Baseline changed during preparation')
     previous = platform.active()
-    new_version = platform.upload(candidate)
+    if pilot is not None:
+        pilot.check_baseline(previous, old_health)
+        new_version = platform.upload(candidate, timeout=120)
+    else:
+        new_version = platform.upload(candidate)
     # Uploading a version is not a production deployment.
     if platform.active() != previous or identity(platform.health()) != manifest['baseline']:
         raise ValueError('Concurrent deployment detected; uploaded candidate not activated')
     release_guard(data, platform.health())
-    current = switch_owned(platform, previous, new_version)
+    current = switch_owned(platform, previous, new_version,
+                           before_switch=pilot.check_time if pilot is not None else None)
     try:
-        platform.verify(data['xml_checked_at'])
+        if pilot is not None:
+            platform.verify(data['xml_checked_at'], timeout=60)
+        else:
+            platform.verify(data['xml_checked_at'])
     except Exception:
         restored = switch_owned(platform, current, previous['version_id'])
         # Restored timestamps must match the old snapshot, including expired data.
         verify_restored(platform, restored, old_health)
         raise RuntimeError('Release failed; exact previous version restored') from None
     require_active(platform, current)
-    return {'result':'deployed', 'previous_version':previous['version_id'], 'version':new_version}
+    result = {'result':'deployed', 'previous_version':previous['version_id'], 'version':new_version}
+    if pilot is not None:
+        result['deployment_id'] = current['deployment_id']
+    return result
 
 
 if __name__ == '__main__':
@@ -211,9 +241,14 @@ if __name__ == '__main__':
     mode.add_argument('--verify-only', action='store_true')
     args = parser.parse_args()
     try:
-        print(json.dumps(verify_access() if args.verify_only else deploy(args.work)))
+        if args.verify_only:
+            result = verify_access()
+        else:
+            pilot = require_permit() if os.environ.get('GITHUB_EVENT_NAME') == 'schedule' else None
+            result = deploy(args.work, pilot=pilot)
+        print(json.dumps(result))
     except Exception as exc:
         # Error strings here are fixed, never Cloudflare payloads or credentials.
-        print('MCP release FAILED: '+str(exc) if isinstance(exc, RuntimeError)
+        print('MCP release FAILED: '+str(exc) if isinstance(exc, (RuntimeError, PilotDenied))
               else 'MCP release FAILED: '+type(exc).__name__, file=sys.stderr)
         sys.exit(1)
