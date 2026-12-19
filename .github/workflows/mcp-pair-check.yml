@@ -1,0 +1,41 @@
+name: MCP pair check (read only)
+on:
+  workflow_run:
+    workflows:
+      - 'KupTeraz.sk – aktualizacia OpenAI feedu'
+      - 'SvetPristroju.cz – aktualizacia OpenAI feedu'
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: >-
+      github.repository == 'vargatrade/chatgpt-product-feeds' &&
+      github.event.repository.private == false &&
+      github.event.repository.default_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.run_attempt == 1 &&
+      vars.MCP_SHADOW_ENABLED == 'true' &&
+      vars.MCP_PAIR_START_UTC != '' &&
+      vars.MCP_MONITOR_ENABLED == 'true' &&
+      vars.MCP_DEPLOY_ENABLED == 'false' &&
+      vars.MCP_ROLLBACK_TEST_ENABLED == 'false' &&
+      !vars.MCP_AUTOMATION_PILOT &&
+      (vars.MCP_AUTOMATION_ENABLED == '' || vars.MCP_AUTOMATION_ENABLED == 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Compare both current XML exports with pinned CSV files
+        env:
+          MCP_PAIR_START_UTC: ${{ vars.MCP_PAIR_START_UTC }}
+        run: python mcp/scripts/pair_check.py
